@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>Usage du mot "avant-midi" — visualisation</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <!-- Raleway -->
+  <link href="https://fonts.googleapis.com/css2?family=Raleway:wght@400&display=swap" rel="stylesheet">
+  <style>
+    html,body { height:100%; margin:0; font-family: 'Raleway', sans-serif; }
+    #map { height:100vh; width:100%; }
+    #controls {
+      position: absolute;
+      top: 10px; left: 50%; transform: translateX(-50%);
+      z-index: 1400;
+      background: rgba(255,255,255,0.95);
+      padding: 8px 12px;
+      border-radius: 8px;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    button {
+      padding: 7px 12px;
+      border: none;
+      border-radius: 8px;
+      background: #2d9bf0;
+      color: white;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button:hover { background:#2382c9; }
+    button[disabled] { opacity:.6; cursor:not-allowed; }
+
+    /* label style (only country name, not bold) */
+    .country-label {
+      background: rgba(255,255,255,0.95);
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(0,0,0,0.08);
+      font-size: 14px;
+      font-weight: 400; /* normal */
+      white-space: nowrap;
+      font-family: 'Raleway', sans-serif;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.06);
+    }
+
+    /* Animation aura scale 1.0 → 1.2 → 1.0 (plus subtile) */
+    .aura {
+      transform-origin: center center;
+      animation: auraPulse 3s ease-in-out infinite;
+      opacity: 0.7;
+    }
+    @keyframes auraPulse {
+      0%   { transform: scale(1.0); opacity: 0.7; }
+      50%  { transform: scale(1.2); opacity: 0.25; }
+      100% { transform: scale(1.0); opacity: 0.7; }
+    }
+
+    /* small status text */
+    #status { font-size: 14px; color:#222; min-width:200px; display:inline-block; }
+  </style>
+</head>
+<body>
+  <div id="controls" role="region" aria-label="Contrôles">
+    <button id="startBtn">▶️ Démarrer la visualisation</button>
+    <button id="replayBtn">🔁 Rejouer</button>
+    <span id="status" aria-live="polite">Prêt — clique sur Démarrer</span>
+  </div>
+
+  <div id="map" role="region" aria-label="Carte interactive"></div>
+
+  <!-- son discret (claquement de doigt) -->
+  <audio id="popSound" preload="auto">
+    <source src="https://actions.google.com/sounds/v1/impacts/finger_snap.ogg" type="audio/ogg">
+    <source src="https://actions.google.com/sounds/v1/impacts/finger_snap.mp3" type="audio/mpeg">
+    <!-- fallback silence if not supported -->
+  </audio>
+
+  <!-- Leaflet JS placé en bas pour garantie de chargement après DOM -->
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+  <script>
+  (function () {
+    // --- CONFIG couleurs par continent ---
+    var COLORS = {
+      "Europe": "#ff2882",
+      "Afrique": "#ffb400",
+      "Asie": "#000000",
+      "Amerique_Nord": "#00ebd2",
+      "Amerique_CS": "#ff6923"
+    };
+
+    // --- Séquence (ordre demandé) ---
+    var steps = [
+      { coords: [56.1304, -106.3468], country: "Canada",   continent: "Amerique_Nord" },
+      { coords: [33.8547, 35.8623],   country: "Liban",    continent: "Asie" },
+      { coords: [-4.4419, 15.2663],   country: "RDC",      continent: "Afrique" },
+      { coords: [3.8480, 11.5021],    country: "Cameroun", continent: "Afrique" },
+      { coords: [50.8503, 4.3517],    country: "Belgique", continent: "Europe" }
+    ];
+
+    // --- ETAT ---
+    var map = null;
+    var revealed = []; // contiendra { marker, label, aura } pour chaque step
+    var isPlaying = false;
+
+    // UI
+    var startBtn, replayBtn, statusEl, soundEl;
+
+    // Durées (ms)
+    var FLY_DUR_SEC = 2.0;
+    var BETWEEN_MS = 1800;
+    var BEFORE_FLY_MS = 250;
+
+    // --- util ---
+    function setStatus(txt){ if (statusEl) statusEl.textContent = txt || ''; }
+
+    function safeEscape(s){ return String(s).replace(/[&<>"']/g, function(m){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[m]; }); }
+
+    function playSnap(){
+      if (!soundEl) return;
+      try {
+        soundEl.pause();        // si en cours
+        soundEl.currentTime = 0;
+        soundEl.volume = 0.55;  // discret
+        var p = soundEl.play();
+        if (p && typeof p.then === 'function') p.catch(function(){});
+      } catch(e){}
+    }
+
+    // --- initialisation ---
+    function initMap(){
+      if (!window.L) throw new Error('Leaflet non chargé. Vérifie ta connexion et le CDN.');
+      map = L.map('map', { zoomControl:true }).setView([20,5], 2);
+
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© OpenStreetMap contributors'
+      }).addTo(map);
+
+      var bounds = L.latLngBounds(steps.map(function(s){ return s.coords; }));
+      map.fitBounds(bounds.pad ? bounds.pad(0.25) : bounds, { animate: false });
+    }
+
+    // --- crée et ajoute l'élément d'une étape (marker + label + aura) ---
+    function revealStep(index){
+      var step = steps[index];
+      if (!step) return;
+      var color = COLORS[step.continent] || '#3388ff';
+
+      var marker = L.circleMarker(step.coords, {
+        radius: 6,
+        color: color,
+        weight: 2,
+        fillColor: color,
+        fillOpacity: 1
+      }).addTo(map);
+
+      var label = L.marker(step.coords, {
+        icon: L.divIcon({
+          className: 'country-label',
+          html: safeEscape(step.country),
+          iconSize: [120, 26],
+          iconAnchor: [60, -12]
+        })
+      }).addTo(map);
+
+      var auraRadius = 1200000;
+      if (step.country === 'Canada') auraRadius = 2000000;
+
+      var aura = L.circle(step.coords, {
+        radius: auraRadius,
+        color: color,
+        weight: 2,
+        fillColor: color,
+        fillOpacity: 0.12
+      }).addTo(map);
+
+      // applique la classe CSS animée sur l'élément SVG (retry si nécessaire)
+      function attachAuraClassTry(attemptsLeft){
+        var el = aura.getElement(); // SVG path element
+        if (el) {
+          el.classList.add('aura');
+        } else if (attemptsLeft > 0) {
+          setTimeout(function(){ attachAuraClassTry(attemptsLeft - 1); }, 50);
+        }
+      }
+      attachAuraClassTry(8);
+
+      // son discret à CHAQUE étape
+      playSnap();
+
+      revealed.push({ marker: marker, label: label, aura: aura });
+    }
+
+    // --- nettoie (pour rejouer) ---
+    function clearRevealed(){
+      revealed.forEach(function(o){
+        try { if (o.marker) map.removeLayer(o.marker); } catch(e){}
+        try { if (o.label) map.removeLayer(o.label); } catch(e){}
+        try { if (o.aura) map.removeLayer(o.aura); } catch(e){}
+      });
+      revealed = [];
+    }
+
+    // --- lecture séquentielle ---
+    function playSequence(){
+      if (isPlaying) return;
+      if (!map) { setStatus('La carte n’est pas prête.'); return; }
+      isPlaying = true;
+      setStatus('Lecture en cours… 1/' + steps.length);
+      startBtn.setAttribute('disabled','true');
+
+      clearRevealed();
+
+      var idx = 0;
+      function next(){
+        if (!isPlaying) return; // permet d'interrompre proprement
+        if (idx >= steps.length){
+          setTimeout(function(){
+            setStatus('🎉 Visualisation terminée — tu peux rejouer.');
+            startBtn.removeAttribute('disabled');
+            isPlaying = false;
+            var bounds = L.latLngBounds(steps.map(function(s){ return s.coords; }));
+            try { map.flyTo(bounds.getCenter(), 2, { duration: 1.2 }); } catch(e){}
+          }, 250);
+          return;
+        }
+
+        // capture de l'index et de l'objet étape pour éviter le bug d'index dans les callbacks
+        var stepIdx = idx;
+        var s = steps[stepIdx];
+
+        // révéler l'étape (Canada est bien la première)
+        revealStep(stepIdx);
+
+        // fly vers CETTE même étape (et pas la suivante)
+        setTimeout(function(){
+          try { map.flyTo(s.coords, 5, { duration: FLY_DUR_SEC }); } catch(e){}
+        }, BEFORE_FLY_MS);
+
+        // status cohérent avec l'étape en cours
+        setTimeout(function(){
+          setStatus('Lecture en cours… ' + (stepIdx+1) + '/' + steps.length);
+        }, BEFORE_FLY_MS + (FLY_DUR_SEC * 1000));
+
+        // avancer l'index après avoir programmé les timers
+        idx++;
+
+        // planifier l'étape suivante
+        setTimeout(next, BEFORE_FLY_MS + (FLY_DUR_SEC * 1000) + BETWEEN_MS);
+      }
+
+      next();
+    }
+
+    // --- réinitialiser visuel + état ---
+    function resetVisual(){
+      clearRevealed();
+      try {
+        var bounds = L.latLngBounds(steps.map(function(s){ return s.coords; }));
+        map.fitBounds(bounds.pad ? bounds.pad(0.25) : bounds, { animate: true });
+      } catch(e){}
+      setStatus('Prêt — clique sur Démarrer');
+    }
+
+    // --- Attache des handlers après DOM ready ---
+    document.addEventListener('DOMContentLoaded', function(){
+      startBtn = document.getElementById('startBtn');
+      replayBtn = document.getElementById('replayBtn');
+      statusEl = document.getElementById('status');
+      soundEl = document.getElementById('popSound');
+
+      try {
+        initMap();
+      } catch (err) {
+        console.error('Erreur initialisation carte:', err);
+        setStatus('Erreur initialisation carte — voir console.');
+        return;
+      }
+
+      // Débloque l'audio sur le premier clic (politiques d’autoplay)
+      startBtn.addEventListener('click', function(){
+        try {
+          soundEl.muted = true;
+          soundEl.play().then(function(){
+            soundEl.pause();
+            soundEl.muted = false;
+            soundEl.currentTime = 0;
+          }).catch(function(){});
+        } catch(e){}
+        playSequence();
+      });
+
+      replayBtn.addEventListener('click', function(){
+        if (isPlaying){
+          isPlaying = false;
+          startBtn.removeAttribute('disabled');
+        }
+        resetVisual();
+      });
+    });
+  })();
+  </script>
+</body>
+</html>
